@@ -1,0 +1,49 @@
+# Generische, oeffentliche Beispiele. Keine internen Registry-Ziele,
+# keine Konten, IDs oder Zugangsdaten.
+# Die Tag-Werte sind illustrative Ausgangswerte, keine Empfehlung.
+images:
+  - image: nextcloud
+    current_tag: "1.2.3"
+    policy: patch
+    exclude: false
+    pin_major: null
+    require_approval: false
+    skip_tags:
+      - "*-rc*"
+      - "*-beta*"
+    window:
+      days: [mon, tue, wed, thu, fri]
+      start: "09:00"
+      end: "17:00"
+      timezone: Europe/Berlin
+
+  - image: postgres
+    current_tag: "1.4"
+    policy: minor
+    exclude: false
+    pin_major: null
+    require_approval: true
+    skip_tags:
+      - "*-rc*"
+      - "*-beta*"
+    window: always
+
+  - image: redis
+    current_tag: "1.2.3"
+    policy: patch
+    exclude: false
+    pin_major: 1
+    require_approval: false
+    skip_tags:
+      - "latest"
+      - "*-alpine"
+    window: always
+
+  - image: caddy
+    current_tag: "1.0.0"
+    policy: major
+    exclude: true
+    pin_major: null
+    require_approval: true
+    skip_tags: []
+    window: always

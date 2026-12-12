@@ -1,0 +1,304 @@
+# Kanonische GitLab-Pipeline fuer unikat-cloud/cicd (Entwurf).
+#
+# Stand: 2026-12-12
+# Bei Aenderungen der Pipelines neu gegenlesen.
+#
+# Grundsatz: keine echten URLs, IDs, Konten, Tokens oder Installationspfade im
+# Repository. Ziele und Zugangsdaten kommen aus geschuetzten CI-Variablen.
+#
+# Enthaltene Muster:
+#   - Image-Build mit docker buildx und Registry-Cache (type=registry)
+#   - Trivy: UNKNOWN/LOW/MEDIUM mit exit 0, HIGH/CRITICAL mit exit 1
+#   - Image-Updates als Vorschlag, Benachrichtigung per Webhook mit Header
+#   - Coolify-Deploy mit Bestaetigung, Status-Poll und Smoke-Test
+#
+# Allgemeine Dokumentation:
+#   https://docs.gitlab.com/ee/ci/
+#   https://docs.docker.com/build/cache/backends/registry/
+#   https://trivy.dev/latest/docs/
+#   https://docs.coolify.io/api/
+
+stages:
+  - verify
+  - build
+  - scan
+  - deploy
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $UPDATE_PIPELINE == "true"'
+    - when: always
+
+variables:
+  GIT_DEPTH: "20"
+  DOCKER_BUILDKIT: "1"
+  IMAGE_PREFIX: "$CI_REGISTRY_IMAGE"
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+default:
+  interruptible: true
+  tags:
+    - docker
+
+# ---------------------------------------------------------------------------
+# Vorlagen
+# ---------------------------------------------------------------------------
+
+.docker_job:
+  image: docker:27-cli
+  variables:
+    DOCKER_HOST: "unix:///var/run/docker.sock"
+  before_script:
+    - |
+      if [ -z "$CI_REGISTRY" ]; then
+        echo "FEHLER: CI_REGISTRY ist nicht gesetzt."
+        exit 1
+      fi
+      echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+
+.trivy_job:
+  image:
+    name: aquasec/trivy:latest
+    entrypoint: [""]
+  variables:
+    TRIVY_NO_PROGRESS: "true"
+    TRIVY_CACHE_DIR: ".trivycache/"
+    TRIVY_USERNAME: "$CI_REGISTRY_USER"
+    TRIVY_PASSWORD: "$CI_REGISTRY_PASSWORD"
+  cache:
+    key: trivy
+    paths:
+      - .trivycache/
+
+.deploy_template:
+  stage: deploy
+  image: curlimages/curl:latest
+  interruptible: false
+  script:
+    - |
+      # Pflichtvariablen: fehlt eine, ist der Deploy nicht ausgefuehrt worden.
+      # Ein stilles Ueberspringen wuerde einen nicht erfolgten Deploy gruen melden.
+      for name in COOLIFY_TOKEN APP_UUID COOLIFY_API_URL DEPLOY_URL; do
+        eval "wert=\${$name:-}"
+        if [ -z "$wert" ]; then
+          echo "FEHLER: $name ist nicht gesetzt - Deploy wird nicht ausgefuehrt."
+          exit 1
+        fi
+      done
+    - |
+      # Die Antwort enthaelt deployment_uuid. Sie wird im selben Shell-Lauf
+      # weiterverwendet, damit der Status-Poll auf genau diesen Lauf zeigt.
+      antwort=$(curl --silent --show-error --fail-with-body --retry 3 --retry-delay 5 \
+        -X POST "${COOLIFY_API_URL}/deploy?uuid=${APP_UUID}&force=false" \
+        -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
+        -H "Content-Type: application/json")
+      echo "$antwort"
+      deployment_uuid=$(echo "$antwort" | sed -n 's/.*"deployment_uuid":"\([^"]*\)".*/\1/p')
+      if [ -z "$deployment_uuid" ]; then
+        echo "FEHLER: keine deployment_uuid in der Coolify-Antwort."
+        exit 1
+      fi
+      echo "Deployment registriert: $deployment_uuid"
+    - |
+      # Status bis finished pollen. Alles andere als finished/failed/cancelled
+      # ist ein Uebergangszustand und wird erneut abgefragt.
+      status=""
+      for versuch in $(seq 1 60); do
+        body=$(curl --silent --show-error --fail-with-body \
+          -H "Authorization: Bearer ${COOLIFY_TOKEN}" \
+          "${COOLIFY_API_URL}/deployments/${deployment_uuid}") || {
+          echo "FEHLER: Deployment-Status nicht abrufbar (Versuch $versuch/60)."
+          exit 1
+        }
+        status=$(echo "$body" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p' | head -1)
+        echo "  [$((versuch * 10))s] status=$status"
+        case "$status" in
+          finished) break ;;
+          failed|cancelled|cancelled-by-user|error)
+            echo "FEHLER: Deployment endete mit Status '$status'."
+            exit 1 ;;
+          queued|in_progress) sleep 10 ;;
+          *)
+            echo "FEHLER: unbekannter Deployment-Status '$status'."
+            exit 1 ;;
+        esac
+      done
+      if [ "$status" != "finished" ]; then
+        echo "FEHLER: Deployment nach 600 s nicht abgeschlossen (Status '$status')."
+        exit 1
+      fi
+    - |
+      # Smoke-Test gegen die Live-URL. Erst HTTP 200 gilt als Erfolg.
+      for versuch in 1 2 3 4 5 6; do
+        code=$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' "$DEPLOY_URL" || echo "000")
+        echo "  Smoke-Test $versuch/6: HTTP $code"
+        if [ "$code" = "200" ]; then
+          exit 0
+        fi
+        sleep 10
+      done
+      echo "FEHLER: Smoke-Test fehlgeschlagen - $DEPLOY_URL antwortet nicht mit 200."
+      exit 1
+
+# ---------------------------------------------------------------------------
+# Update-Pipeline
+# ---------------------------------------------------------------------------
+
+image-updates:trigger:
+  stage: .pre
+  trigger:
+    include:
+      - local: pipelines/gitlab/image-updates.gitlab-ci.yml
+    strategy: depend
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "web" && $UPDATE_PIPELINE == "true"'
+
+# ---------------------------------------------------------------------------
+# verify
+# ---------------------------------------------------------------------------
+
+test:image-app:
+  stage: verify
+  image: python:3.12-slim
+  script:
+    - cd pipelines/gitlab/image-app
+    - python -m pip install --disable-pip-version-check -r requirements.txt
+    - python -m pytest -q --junitxml=report.xml
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - pipelines/gitlab/image-app/report.xml
+    reports:
+      junit: pipelines/gitlab/image-app/report.xml
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $UPDATE_PIPELINE == "true"'
+      when: never
+    - when: on_success
+
+# ---------------------------------------------------------------------------
+# build
+# ---------------------------------------------------------------------------
+
+build:image-app:
+  stage: build
+  extends: .docker_job
+  needs: ["test:image-app"]
+  script:
+    - |
+      set -eu
+      IMAGE="${IMAGE_PREFIX}/image-app"
+      ARGS="--push --provenance=false --pull"
+      ARGS="$ARGS --file pipelines/gitlab/image-app/Dockerfile"
+      ARGS="$ARGS --cache-from type=registry,ref=${IMAGE}:buildcache"
+      ARGS="$ARGS --cache-to type=registry,ref=${IMAGE}:buildcache,mode=max"
+      ARGS="$ARGS --build-arg BUILDKIT_INLINE_CACHE=1"
+      ARGS="$ARGS --label org.opencontainers.image.source=${CI_PROJECT_URL}"
+      ARGS="$ARGS --label org.opencontainers.image.revision=${CI_COMMIT_SHA}"
+      ARGS="$ARGS --label org.opencontainers.image.version=${CI_COMMIT_TAG:-$CI_COMMIT_SHORT_SHA}"
+      ARGS="$ARGS --tag ${IMAGE}:${CI_COMMIT_SHORT_SHA}"
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        ARGS="$ARGS --tag ${IMAGE}:latest"
+      fi
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        ARGS="$ARGS --tag ${IMAGE}:${CI_COMMIT_TAG}"
+      fi
+      echo "${IMAGE}:${CI_COMMIT_SHORT_SHA}" > image-ref.txt
+      # Unquoted $ARGS ist Absicht: das Wort-Splitting erzeugt die Argumentliste.
+      docker buildx build $ARGS pipelines/gitlab/image-app
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - image-ref.txt
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $UPDATE_PIPELINE == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH == "test"'
+    - if: '$CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      when: manual
+      allow_failure: true
+
+# ---------------------------------------------------------------------------
+# scan
+# ---------------------------------------------------------------------------
+
+scan:image-app:
+  stage: scan
+  extends: .trivy_job
+  needs: ["build:image-app"]
+  script:
+    - trivy image --exit-code 0 --severity UNKNOWN,LOW,MEDIUM "${IMAGE_PREFIX}/image-app:${CI_COMMIT_SHORT_SHA}"
+    - trivy image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed "${IMAGE_PREFIX}/image-app:${CI_COMMIT_SHORT_SHA}"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $UPDATE_PIPELINE == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_BRANCH == "test"'
+    - if: '$CI_COMMIT_TAG'
+
+smoke:image-app:
+  stage: scan
+  image: docker:27-cli
+  tags:
+    - docker
+  needs: ["build:image-app"]
+  script:
+    - |
+      set -e
+      # Harte Voraussetzung: ohne docker compose wird der Test nicht still
+      # uebersprungen, sondern der Job bricht mit exit 1 ab.
+      if ! docker compose version; then
+        echo "FEHLER: docker compose ist nicht verfuegbar - Smoke-Test nicht ausgefuehrt."
+        exit 1
+      fi
+      cd pipelines/gitlab/image-app
+      PROJECT="cicd-smoke-${CI_PIPELINE_ID}"
+      docker compose -p "$PROJECT" -f docker-compose.test.yml up -d --build
+      docker compose -p "$PROJECT" -f docker-compose.test.yml run --rm smoke
+  after_script:
+    - docker compose -p "$PROJECT" -f docker-compose.test.yml down --volumes --remove-orphans || true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $UPDATE_PIPELINE == "true"'
+      when: never
+    - when: on_success
+
+# ---------------------------------------------------------------------------
+# deploy
+# ---------------------------------------------------------------------------
+
+deploy:test:
+  extends: .deploy_template
+  variables:
+    APP_UUID: "$COOLIFY_APP_UUID_TEST"
+    DEPLOY_URL: "$DEPLOY_URL_TEST"
+  resource_group: test
+  environment:
+    name: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $UPDATE_PIPELINE == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == "test"'
+      when: on_success
+    - when: never
+
+deploy:prod:
+  extends: .deploy_template
+  variables:
+    APP_UUID: "$COOLIFY_APP_UUID_PROD"
+    DEPLOY_URL: "$DEPLOY_URL_PROD"
+  resource_group: production
+  environment:
+    name: production
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || $UPDATE_PIPELINE == "true"'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+      when: manual
+    - if: '$CI_COMMIT_TAG'
+      when: manual
+    - when: never

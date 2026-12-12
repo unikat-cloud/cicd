@@ -1,0 +1,26 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    environment:
+      APP_VERSION: test
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 3s
+
+  smoke:
+    image: curlimages/curl
+    depends_on:
+      app:
+        condition: service_healthy
+    command:
+      - curl
+      - --fail
+      - --silent
+      - --show-error
+      - http://app:8000/health
